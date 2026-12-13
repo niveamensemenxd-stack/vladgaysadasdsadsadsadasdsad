@@ -230,8 +230,8 @@ Out ps_main(float4 pos : SV_POSITION)
 			int mode;
 			float depth_scale;
 			float depth_bias;
-			float pad;
 		};
+		static_assert(sizeof(style_cb) == 48, "style cbuffer must match HLSL layout");
 
 		struct vertex
 		{
