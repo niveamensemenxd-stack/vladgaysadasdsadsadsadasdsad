@@ -51,6 +51,15 @@ namespace native_chams
 				std::chrono::steady_clock::now().time_since_epoch()).count();
 		}
 
+		bool diag_due_pub(long long& last, long long period_ms)
+		{
+			const long long now = now_ms();
+			if (now - last < period_ms)
+				return false;
+			last = now;
+			return true;
+		}
+
 		bool is_overlay_window(HWND hwnd)
 		{
 			char name[64]{};
@@ -71,9 +80,23 @@ namespace native_chams
 		{
 			DXGI_SWAP_CHAIN_DESC desc{};
 			if (FAILED(swap->GetDesc(&desc)))
+			{
+				static long long last = 0;
+				if (diag_due_pub(last, 2000))
+					diag("swap: GetDesc failed %p", swap);
 				return nullptr;
+			}
 			if (is_overlay_window(desc.OutputWindow))
+			{
+				static long long last = 0;
+				if (diag_due_pub(last, 5000))
+				{
+					char name[64]{};
+					GetClassNameA(desc.OutputWindow, name, sizeof(name));
+					diag("swap: skip overlay class=%s hwnd=%p", name, desc.OutputWindow);
+				}
 				return nullptr;
+			}
 
 			width = desc.BufferDesc.Width;
 			height = desc.BufferDesc.Height;
@@ -96,7 +119,12 @@ namespace native_chams
 			swap_entry fresh{};
 			if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
 				reinterpret_cast<void**>(&fresh.device))) || !fresh.device)
+			{
+				static long long last = 0;
+				if (diag_due_pub(last, 2000))
+					diag("swap: GetDevice failed");
 				return nullptr;
+			}
 
 			fresh.device->GetImmediateContext(&fresh.context);
 
@@ -162,12 +190,18 @@ namespace native_chams
 
 			if (original)
 			{
+				static std::atomic<int> hits{ 0 };
+				const int hit = ++hits;
+
 				std::lock_guard<std::mutex> lock(g_hook_mtx);
 				UINT width = 0;
 				UINT height = 0;
 				if (swap_entry* entry = acquire_target(swap, width, height))
 				{
 					g_last_present_ms.store(now_ms());
+					if (hit <= 3 || hit % 600 == 0)
+						diag("present swap=%p vtbl=%p size=%ux%u", swap, vtbl,
+							width, height);
 					render_guarded(entry, width, height);
 				}
 			}
@@ -192,12 +226,18 @@ namespace native_chams
 
 			if (original)
 			{
+				static std::atomic<int> hits{ 0 };
+				const int hit = ++hits;
+
 				std::lock_guard<std::mutex> lock(g_hook_mtx);
 				UINT width = 0;
 				UINT height = 0;
 				if (swap_entry* entry = acquire_target(swap, width, height))
 				{
 					g_last_present_ms.store(now_ms());
+					if (hit <= 3 || hit % 600 == 0)
+						diag("present swap=%p vtbl=%p size=%ux%u", swap, vtbl,
+							width, height);
 					render_guarded(entry, width, height);
 				}
 			}
@@ -281,6 +321,8 @@ namespace native_chams
 				g_resize_orig[vtbl] = reinterpret_cast<resize_fn>(resize_original);
 			if (present1_original)
 				g_present1_orig[vtbl] = reinterpret_cast<present1_fn>(present1_original);
+			diag("patch: vtbl=%p present=%p present1=%p resize=%p", vtbl,
+				present_original, present1_original, resize_original);
 		}
 	}
 
@@ -298,6 +340,7 @@ namespace native_chams
 			if (g_installed)
 				return true;
 		}
+		diag("install: start");
 
 		WNDCLASSEXA wc{};
 		wc.cbSize = sizeof(wc);
@@ -340,6 +383,7 @@ namespace native_chams
 
 		if (FAILED(hr) || !swap)
 		{
+			diag("install: dummy swapchain failed hr=0x%08X", static_cast<unsigned>(hr));
 			DestroyWindow(probe);
 			UnregisterClassA("T4Probe", wc.hInstance);
 			return false;
@@ -375,6 +419,10 @@ namespace native_chams
 		DestroyWindow(probe);
 		// class stays registered; unregistering while other threads may still
 		// reference the vtable is not worth the race.
+		{
+			std::lock_guard<std::mutex> lock(g_hook_mtx);
+			diag("install: ok vtables=%zu", g_present_orig.size());
+		}
 		return true;
 	}
 }

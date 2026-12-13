@@ -11,6 +11,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -20,8 +22,55 @@
 
 namespace native_chams
 {
+	void diag(const char* fmt, ...)
+	{
+		static std::mutex mtx;
+		static FILE* file = nullptr;
+		static bool opened = false;
+
+		std::lock_guard<std::mutex> lock(mtx);
+		if (!opened)
+		{
+			opened = true;
+			char base[MAX_PATH]{};
+			if (GetEnvironmentVariableA("LOCALAPPDATA", base, MAX_PATH))
+			{
+				char dir[MAX_PATH * 2]{};
+				std::snprintf(dir, sizeof(dir), "%s\\vladgay", base);
+				CreateDirectoryA(dir, nullptr);
+				char path[MAX_PATH * 4]{};
+				std::snprintf(path, sizeof(path), "%s\\chams.log", dir);
+				if (fopen_s(&file, path, "a") != 0)
+					file = nullptr;
+			}
+		}
+		if (!file)
+			return;
+
+		SYSTEMTIME st{};
+		GetLocalTime(&st);
+		std::fprintf(file, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute,
+			st.wSecond, st.wMilliseconds);
+		va_list ap;
+		va_start(ap, fmt);
+		std::vfprintf(file, fmt, ap);
+		va_end(ap);
+		std::fputc('\n', file);
+		std::fflush(file);
+	}
+
 	namespace
 	{
+		bool diag_due(long long& last, long long period_ms)
+		{
+			const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+			if (now - last < period_ms)
+				return false;
+			last = now;
+			return true;
+		}
+
 		constexpr char k_hlsl[] = R"HLSL(
 cbuffer Frame : register(b0)
 {
@@ -727,17 +776,37 @@ Out ps_main(VSOut i)
 		}
 
 		if (!ensure_device(*d, device, context))
+		{
+			static long long last = 0;
+			if (diag_due(last, 2000))
+				diag("render: ensure_device failed dev=%p", device);
 			return;
+		}
 		if (!ensure_depth(*d, width, height))
+		{
+			static long long last = 0;
+			if (diag_due(last, 2000))
+				diag("render: ensure_depth failed %ux%u", width, height);
 			return;
+		}
 
 		const math::matrix4 view = game::visengine.get_viewmatrix();
 		if (view.m[3][3] == 0.f && view.m[0][0] == 0.f)
+		{
+			static long long last = 0;
+			if (diag_due(last, 2000))
+				diag("render: no view matrix");
 			return;
+		}
 
 		auto snap = cache::get_snapshot();
 		if (!snap || snap->players.empty())
+		{
+			static long long last = 0;
+			if (diag_due(last, 2000))
+				diag("render: snapshot empty");
 			return;
+		}
 
 		style_cb style{};
 		style.color[0] = settings::visuals::chams_fill_color[0];
@@ -803,6 +872,8 @@ Out ps_main(VSOut i)
 		context->OMSetDepthStencilState(
 			settings::visuals::native_xray ? d->depth_off : d->depth_on, 0);
 
+		int parts_drawn = 0;
+
 		auto draw_entity = [&](const cache::entity_t& entity)
 		{
 			if (!entity.instance.address || entity.parts.empty())
@@ -858,6 +929,7 @@ Out ps_main(VSOut i)
 					continue;
 
 				draw_part(*d, gpu, prim);
+				++parts_drawn;
 			}
 		};
 
@@ -877,6 +949,11 @@ Out ps_main(VSOut i)
 				draw_entity(entity);
 			}
 		}
+
+		static long long last_draw = 0;
+		if (diag_due(last_draw, 2000))
+			diag("render: ok dev=%p size=%ux%u players=%zu parts=%d",
+				device, width, height, snap->players.size(), parts_drawn);
 
 		saved.restore(context);
 	}

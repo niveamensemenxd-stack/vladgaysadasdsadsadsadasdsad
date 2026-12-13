@@ -16,5 +16,8 @@ namespace native_chams
 	// True while the game's Present is firing (overlay must not double-draw).
 	bool game_present_recent();
 
+	// Appends one line to %LOCALAPPDATA%\vladgay\chams.log.
+	void diag(const char* fmt, ...);
+
 	void reset();
 }

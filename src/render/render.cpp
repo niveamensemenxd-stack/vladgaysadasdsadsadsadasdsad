@@ -369,6 +369,37 @@ void render_t::start_render()
 		last_affinity = target_affinity;
 	}
 
+	const int menu_key_mode = settings::menu::menu_keybind_activation_mode;
+	if (menu_key_mode == 1)
+	{
+		running = (GetAsyncKeyState(settings::menu::menu_keybind) & 0x8000) != 0;
+	}
+	else if (menu_key_mode == 2)
+	{
+		running = true;
+	}
+	else if (GetAsyncKeyState(settings::menu::menu_keybind) & 1)
+	{
+		running = !running;
+	}
+
+	// Click-through is decided by the open state, not by which mode toggled it.
+	// Previously hold/always modes never cleared WS_EX_TRANSPARENT, so clicks
+	// fell straight through the menu into the game.
+	static bool style_open = false;
+	if (running != style_open)
+	{
+		style_open = running;
+		const LONG_PTR style = running
+			? (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE)
+			: (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE);
+		SetWindowLongPtrA(detail->window, GWL_EXSTYLE, style);
+		SetWindowPos(detail->window, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+		native_chams::diag("menu: %s exstyle=0x%llX", running ? "open" : "closed",
+			static_cast<unsigned long long>(style));
+	}
+
 	ImGui_ImplDX11_NewFrame();
 	ImGui_ImplWin32_NewFrame();
 
@@ -383,34 +414,29 @@ void render_t::start_render()
 				break;
 		}
 		feed_overlay_input(detail->window);
+
+		static long long last_input_log = 0;
+		const long long now_log = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		if (now_log - last_input_log >= 1000)
+		{
+			last_input_log = now_log;
+			ImGuiIO& io = ImGui::GetIO();
+			POINT p{};
+			GetCursorPos(&p);
+			ScreenToClient(detail->window, &p);
+			native_chams::diag(
+				"input: io=%.1f,%.1f down0=%d cursor=%ld,%ld lmb=%d capture=%d ex=0x%llX",
+				io.MousePos.x, io.MousePos.y, io.MouseDown[0] ? 1 : 0,
+				p.x, p.y, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0,
+				io.WantCaptureMouse ? 1 : 0,
+				static_cast<unsigned long long>(GetWindowLongPtrA(detail->window, GWL_EXSTYLE)));
+		}
 	}
 
 	ImGui::NewFrame();
 
 	esp_font = (settings::visuals::esp_font == 0) ? esp_font_tahoma : esp_font_sp7;
-
-	const int menu_key_mode = settings::menu::menu_keybind_activation_mode;
-	if (menu_key_mode == 1)
-	{
-		running = (GetAsyncKeyState(settings::menu::menu_keybind) & 0x8000) != 0;
-	}
-	else if (menu_key_mode == 2)
-	{
-		running = true;
-	}
-	else if (GetAsyncKeyState(settings::menu::menu_keybind) & 1)
-	{
-		running = !running;
-
-		// Menu open -> swallow clicks so ImGui can use them.
-		// Menu closed -> click-through everything to the game.
-		const LONG_PTR style = running
-			? (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE)
-			: (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE);
-		SetWindowLongPtrA(detail->window, GWL_EXSTYLE, style);
-		SetWindowPos(detail->window, HWND_TOPMOST, 0, 0, 0, 0,
-			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-	}
 }
 
 void render_t::end_render()
