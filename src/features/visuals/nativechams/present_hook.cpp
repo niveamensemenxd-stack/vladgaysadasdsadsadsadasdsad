@@ -22,10 +22,21 @@ namespace native_chams
 			const DXGI_PRESENT_PARAMETERS*);
 		using resize_fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT,
 			UINT, DXGI_FORMAT, UINT);
+		using draw_fn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+
+		draw_fn g_draw_original = nullptr;
+		std::atomic<unsigned long long> g_draw_calls{ 0 };
+		std::atomic<unsigned long long> g_present_hits{ 0 };
 
 		constexpr UINT k_present_index = 8;
 		constexpr UINT k_resize_index = 13;
-		constexpr UINT k_present1_index = 22;
+		// IDXGISwapChain base occupies slots 0..17 (Present=8, GetBuffer=9,
+		// ResizeBuffers=13). Present1 is the first IDXGISwapChain1 method: 18.
+		constexpr UINT k_present1_index = 18;
+		// ID3D11DeviceContext: 7 VSSetConstantBuffers .. 12 IASetVertexBuffers,
+		// 13 IASetIndexBuffer, 14 DrawIndexed. Hooking 12 would pass the vertex
+		// buffer signature through the draw thunk and corrupt the pipeline.
+		constexpr UINT k_draw_index = 14;
 
 		struct swap_entry
 		{
@@ -176,6 +187,14 @@ namespace native_chams
 			}
 		}
 
+		void STDMETHODCALLTYPE draw_hook(ID3D11DeviceContext* ctx, UINT index_count,
+			UINT start_index, INT base_vertex)
+		{
+			++g_draw_calls;
+			if (g_draw_original)
+				g_draw_original(ctx, index_count, start_index, base_vertex);
+		}
+
 		HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain* swap, UINT sync_interval,
 			UINT flags)
 		{
@@ -192,6 +211,7 @@ namespace native_chams
 			{
 				static std::atomic<int> hits{ 0 };
 				const int hit = ++hits;
+				++g_present_hits;
 
 				std::lock_guard<std::mutex> lock(g_hook_mtx);
 				UINT width = 0;
@@ -228,6 +248,7 @@ namespace native_chams
 			{
 				static std::atomic<int> hits{ 0 };
 				const int hit = ++hits;
+				++g_present_hits;
 
 				std::lock_guard<std::mutex> lock(g_hook_mtx);
 				UINT width = 0;
@@ -288,35 +309,62 @@ namespace native_chams
 			return true;
 		}
 
+		bool slot_valid(void** vtbl, UINT index)
+		{
+			if (!vtbl)
+				return false;
+			void* fn = vtbl[index];
+			if (!fn)
+				return false;
+			MEMORY_BASIC_INFORMATION mbi{};
+			if (!VirtualQuery(fn, &mbi, sizeof(mbi)))
+				return false;
+			if (mbi.State != MEM_COMMIT)
+				return false;
+			const DWORD protection = mbi.Protect & 0xFF;
+			return protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
+				protection == PAGE_EXECUTE_READWRITE ||
+				protection == PAGE_EXECUTE_WRITECOPY;
+		}
+
 		void patch_interface(void* iface, bool extended)
 		{
 			if (!iface)
 				return;
 
-			auto* vtbl = *reinterpret_cast<void***>(iface);
+			void** vtbl = *reinterpret_cast<void***>(iface);
 
+			bool need_present = false;
+			bool need_resize = false;
+			bool need_present1 = false;
 			{
 				std::lock_guard<std::mutex> lock(g_hook_mtx);
-				if (g_present_orig.count(vtbl))
-					return;
+				need_present = g_present_orig.count(vtbl) == 0;
+				need_resize = g_resize_orig.count(vtbl) == 0;
+				need_present1 = extended && g_present1_orig.count(vtbl) == 0;
 			}
+
+			if (!need_present && !need_resize && !need_present1)
+				return;
 
 			void* present_original = nullptr;
 			void* resize_original = nullptr;
 			void* present1_original = nullptr;
-			if (!patch_slot(vtbl, k_present_index,
-				reinterpret_cast<void*>(&present_hook), &present_original))
+
+			if (need_present &&
+				!patch_slot(vtbl, k_present_index,
+					reinterpret_cast<void*>(&present_hook), &present_original))
 				return;
-			patch_slot(vtbl, k_resize_index,
-				reinterpret_cast<void*>(&resize_hook), &resize_original);
-			// Present1 exists only on IDXGISwapChain1 and newer vtables; writing
-			// past the end of the base vtable would corrupt .rdata.
-			if (extended)
+			if (need_resize)
+				patch_slot(vtbl, k_resize_index,
+					reinterpret_cast<void*>(&resize_hook), &resize_original);
+			if (need_present1)
 				patch_slot(vtbl, k_present1_index,
 					reinterpret_cast<void*>(&present1_hook), &present1_original);
 
 			std::lock_guard<std::mutex> lock(g_hook_mtx);
-			g_present_orig[vtbl] = reinterpret_cast<present_fn>(present_original);
+			if (present_original)
+				g_present_orig[vtbl] = reinterpret_cast<present_fn>(present_original);
 			if (resize_original)
 				g_resize_orig[vtbl] = reinterpret_cast<resize_fn>(resize_original);
 			if (present1_original)
@@ -329,6 +377,10 @@ namespace native_chams
 	bool game_present_recent()
 	{
 		const long long last = g_last_present_ms.load();
+		static long long last_stat = 0;
+		if (diag_due_pub(last_stat, 3000))
+			diag("stats: game_present=%lld present_hits=%llu drawindexed=%llu",
+				last, g_present_hits.load(), g_draw_calls.load());
 		return last != 0 && (now_ms() - last) < 2000;
 	}
 
@@ -389,6 +441,21 @@ namespace native_chams
 			return false;
 		}
 
+		if (context)
+		{
+			void** dvt = *reinterpret_cast<void***>(context);
+			void* draw_original = nullptr;
+			if (patch_slot(dvt, k_draw_index, reinterpret_cast<void*>(&draw_hook),
+				&draw_original) && draw_original)
+			{
+				g_draw_original = reinterpret_cast<draw_fn>(draw_original);
+				diag("draw hook: vtbl=%p orig=%p valid=%d", dvt, draw_original,
+					slot_valid(dvt, k_draw_index) ? 1 : 0);
+			}
+			else
+				diag("draw hook failed vtbl=%p", dvt);
+		}
+
 		patch_interface(swap, false);
 
 		const IID* iids[] = {
@@ -397,14 +464,50 @@ namespace native_chams
 			&__uuidof(IDXGISwapChain3),
 			&__uuidof(IDXGISwapChain4),
 		};
-		for (const IID* iid : iids)
+		for (int i = 0; i < 4; ++i)
 		{
 			void* queried = nullptr;
-			if (SUCCEEDED(swap->QueryInterface(*iid, &queried)) && queried)
+			const HRESULT qhr = swap->QueryInterface(*iids[i], &queried);
+			diag("qi: swapchain%d hr=0x%08X ptr=%p vtbl=%p", i + 1,
+				static_cast<unsigned>(qhr), queried,
+				queried ? *reinterpret_cast<void***>(queried) : nullptr);
+			if (SUCCEEDED(qhr) && queried)
 			{
 				patch_interface(queried, true);
 				reinterpret_cast<IUnknown*>(queried)->Release();
 			}
+		}
+
+		// Guaranteed IDXGISwapChain1 vtable: an object created through factory2.
+		// QI on the legacy object can return the base 18-slot array, where slot 18
+		// does not exist and writing it would corrupt dxgi .rdata.
+		IDXGIFactory2* factory = nullptr;
+		if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory2),
+			reinterpret_cast<void**>(&factory))) && factory)
+		{
+			DXGI_SWAP_CHAIN_DESC1 d1{};
+			d1.Width = 4;
+			d1.Height = 4;
+			d1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			d1.SampleDesc.Count = 1;
+			d1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			d1.BufferCount = 2;
+			d1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+			IDXGISwapChain1* swap1 = nullptr;
+			const HRESULT shr = factory->CreateSwapChainForHwnd(device, probe, &d1,
+				nullptr, nullptr, &swap1);
+			diag("factory1: hr=0x%08X ptr=%p vtbl=%p", static_cast<unsigned>(shr),
+				swap1, swap1 ? *reinterpret_cast<void***>(swap1) : nullptr);
+			if (SUCCEEDED(shr) && swap1)
+			{
+				patch_interface(swap1, true);
+				swap1->Release();
+			}
+			factory->Release();
+		}
+		else
+		{
+			diag("factory1: unavailable");
 		}
 
 		{
@@ -421,7 +524,8 @@ namespace native_chams
 		// reference the vtable is not worth the race.
 		{
 			std::lock_guard<std::mutex> lock(g_hook_mtx);
-			diag("install: ok vtables=%zu", g_present_orig.size());
+			diag("install: ok vtables=%zu present1=%zu", g_present_orig.size(),
+				g_present1_orig.size());
 		}
 		return true;
 	}
