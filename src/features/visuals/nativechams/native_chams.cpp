@@ -33,6 +33,7 @@ cbuffer Frame : register(b0)
     float4 v1;
     float4 v2;
     float4 v3;
+    float4 viewport;
 };
 
 cbuffer Cham : register(b13)
@@ -62,6 +63,8 @@ VSOut vs_main(VSIn i)
     float4 w = float4(wp, 1.0);
     VSOut o;
     o.pos = float4(dot(v0, w), dot(v1, w), dot(v2, w), dot(v3, w));
+    o.pos.x *= viewport.x;
+    o.pos.y *= viewport.y;
     return o;
 }
 
@@ -216,6 +219,7 @@ Out ps_main(float4 pos : SV_POSITION)
 			float v1[4];
 			float v2[4];
 			float v3[4];
+			float viewport[4];
 		};
 
 		struct style_cb
@@ -567,6 +571,7 @@ Out ps_main(float4 pos : SV_POSITION)
 			std::memcpy(fc.v1, g_frame_view.v1, sizeof(fc.v1));
 			std::memcpy(fc.v2, g_frame_view.v2, sizeof(fc.v2));
 			std::memcpy(fc.v3, g_frame_view.v3, sizeof(fc.v3));
+			std::memcpy(fc.viewport, g_frame_view.viewport, sizeof(fc.viewport));
 
 			D3D11_MAPPED_SUBRESOURCE mapped{};
 			if (SUCCEEDED(g.context->Map(g.frame_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -647,6 +652,13 @@ Out ps_main(float4 pos : SV_POSITION)
 			g_frame_view.v2[i] = view.m[2][i];
 			g_frame_view.v3[i] = view.m[3][i];
 		}
+
+		// clip-space -> overlay backbuffer (game viewport may differ in size)
+		const math::vector2 game_dims = game::visengine.get_dimensions();
+		g_frame_view.viewport[0] = game_dims.x > 1.f ? width / game_dims.x : 1.f;
+		g_frame_view.viewport[1] = game_dims.y > 1.f ? height / game_dims.y : 1.f;
+		g_frame_view.viewport[2] = 0.f;
+		g_frame_view.viewport[3] = 0.f;
 
 		D3D11_VIEWPORT vp{};
 		vp.Width = static_cast<float>(width);
