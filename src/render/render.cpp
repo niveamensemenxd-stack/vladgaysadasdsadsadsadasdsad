@@ -62,6 +62,68 @@ namespace helper
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+namespace
+{
+	// Raw-input virtual cursor. The game owns mouse capture, so WM_MOUSEMOVE
+	// never reaches this window with usable deltas. RIDEV_INPUTSINK still
+	// delivers a copy of every raw mouse packet to us without touching the
+	// OS cursor position, clip rectangle, or visibility.
+	float g_vcursor_x = 0.f;
+	float g_vcursor_y = 0.f;
+	bool g_vcursor_ready = false;
+	bool g_raw_registered = false;
+
+	void ensure_raw_input(HWND hwnd)
+	{
+		if (g_raw_registered || !hwnd)
+			return;
+
+		RAWINPUTDEVICE rid{};
+		rid.usUsagePage = 0x01;
+		rid.usUsage = 0x02;
+		rid.dwFlags = RIDEV_INPUTSINK;
+		rid.hwndTarget = hwnd;
+		g_raw_registered = RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
+	}
+
+	void seed_virtual_cursor(HWND hwnd)
+	{
+		POINT p{};
+		if (!GetCursorPos(&p))
+			return;
+		ScreenToClient(hwnd, &p);
+		g_vcursor_x = static_cast<float>(p.x);
+		g_vcursor_y = static_cast<float>(p.y);
+		g_vcursor_ready = true;
+	}
+
+	void apply_raw_motion(const RAWMOUSE& mouse)
+	{
+		if (!g_vcursor_ready)
+			return;
+
+		if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE)
+		{
+			const float w = static_cast<float>(GetSystemMetrics(SM_CXSCREEN));
+			const float h = static_cast<float>(GetSystemMetrics(SM_CYSCREEN));
+			g_vcursor_x = w * (static_cast<float>(mouse.lLastX) / 65535.f);
+			g_vcursor_y = h * (static_cast<float>(mouse.lLastY) / 65535.f);
+		}
+		else
+		{
+			g_vcursor_x += static_cast<float>(mouse.lLastX);
+			g_vcursor_y += static_cast<float>(mouse.lLastY);
+		}
+
+		const float w = static_cast<float>(GetSystemMetrics(SM_CXSCREEN) - 1);
+		const float h = static_cast<float>(GetSystemMetrics(SM_CYSCREEN) - 1);
+		if (g_vcursor_x < 0.f) g_vcursor_x = 0.f;
+		if (g_vcursor_y < 0.f) g_vcursor_y = 0.f;
+		if (g_vcursor_x > w) g_vcursor_x = w;
+		if (g_vcursor_y > h) g_vcursor_y = h;
+	}
+}
+
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam))
@@ -71,6 +133,24 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 	switch (msg)
 	{
+	case WM_INPUT:
+	{
+		UINT size = 0;
+		if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr,
+			&size, sizeof(RAWINPUTHEADER)) != 0 || size == 0 || size > 128)
+			break;
+
+		RAWINPUT raw{};
+		size = sizeof(raw);
+		if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &raw,
+			&size, sizeof(RAWINPUTHEADER)) != size)
+			break;
+
+		if (raw.header.dwType == RIM_TYPEMOUSE)
+			apply_raw_motion(raw.data.mouse);
+		break;
+	}
+
 	case WM_SYSCOMMAND:
 		if ((wParam & 0xfff0) == SC_KEYMENU)
 		{
@@ -332,17 +412,14 @@ void render_t::destroy_imgui()
 namespace
 {
 	// The game owns mouse capture and raw input, so WM_MOUSEMOVE never reaches
-	// our window. Feed ImGui from the global cursor/button state instead.
+	// our window. Feed ImGui from the raw-input virtual cursor and global
+	// button state; the OS cursor is left completely alone.
 	void feed_overlay_input(HWND hwnd)
 	{
 		ImGuiIO& io = ImGui::GetIO();
+		(void)hwnd;
 
-		POINT cursor{};
-		if (GetCursorPos(&cursor))
-		{
-			ScreenToClient(hwnd, &cursor);
-			io.AddMousePosEvent(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
-		}
+		io.AddMousePosEvent(g_vcursor_x, g_vcursor_y);
 
 		static const int buttons[5] = {
 			VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2
@@ -403,16 +480,20 @@ void render_t::start_render()
 	ImGui_ImplDX11_NewFrame();
 	ImGui_ImplWin32_NewFrame();
 
+	{
+		ImGuiIO& io = ImGui::GetIO();
+		io.MouseDrawCursor = running;
+	}
+
 	if (running)
 	{
-		// Roblox clips + hides the cursor while mouselocked; undo that so the
-		// menu is actually usable, and drive ImGui from global input.
-		ClipCursor(nullptr);
-		for (int i = 0; i < 8; ++i)
-		{
-			if (ShowCursor(TRUE) >= 0)
-				break;
-		}
+		// Never touch ClipCursor/ShowCursor here. Roblox re-asserts its own
+		// mouselock every frame; fighting it breaks camera drag and leaves the
+		// OS cursor flickering. A raw-input virtual cursor keeps the menu
+		// usable with zero interference.
+		ensure_raw_input(detail->window);
+		if (!g_vcursor_ready)
+			seed_virtual_cursor(detail->window);
 		feed_overlay_input(detail->window);
 
 		static long long last_input_log = 0;
@@ -422,16 +503,18 @@ void render_t::start_render()
 		{
 			last_input_log = now_log;
 			ImGuiIO& io = ImGui::GetIO();
-			POINT p{};
-			GetCursorPos(&p);
-			ScreenToClient(detail->window, &p);
 			native_chams::diag(
-				"input: io=%.1f,%.1f down0=%d cursor=%ld,%ld lmb=%d capture=%d ex=0x%llX",
+				"input: io=%.1f,%.1f down0=%d vcur=%.0f,%.0f lmb=%d capture=%d raw=%d ex=0x%llX",
 				io.MousePos.x, io.MousePos.y, io.MouseDown[0] ? 1 : 0,
-				p.x, p.y, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0,
-				io.WantCaptureMouse ? 1 : 0,
+				g_vcursor_x, g_vcursor_y,
+				(GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0,
+				io.WantCaptureMouse ? 1 : 0, g_raw_registered ? 1 : 0,
 				static_cast<unsigned long long>(GetWindowLongPtrA(detail->window, GWL_EXSTYLE)));
 		}
+	}
+	else
+	{
+		g_vcursor_ready = false;
 	}
 
 	ImGui::NewFrame();
@@ -463,11 +546,19 @@ void render_t::end_render()
 	}
 
 	// Chams belong to the game's own swapchain (Present hook). Only fall back to
-	// the overlay device when the game is not presenting through us.
+	// the overlay device when the game is not presenting through us AND the
+	// game window is foreground - a topmost overlay would otherwise paint
+	// chams across Explorer and every other app.
 	if (!native_chams::game_present_recent())
 	{
-		native_chams::render_device(detail->device, detail->device_context,
-			detail->render_target_view, target_width, target_height);
+		const HWND game_window = game::roblox_window;
+		const HWND foreground = GetForegroundWindow();
+		const bool game_foreground = game_window && foreground == game_window;
+		if (game_foreground)
+		{
+			native_chams::render_device(detail->device, detail->device_context,
+				detail->render_target_view, target_width, target_height);
+		}
 	}
 
 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

@@ -393,6 +393,11 @@ namespace native_chams
 				return true;
 		}
 		diag("install: start");
+		diag("modules: vulkan-1=%d d3d12=%d d3d11=%d dxgi=%d",
+			GetModuleHandleA("vulkan-1.dll") != nullptr,
+			GetModuleHandleA("d3d12.dll") != nullptr,
+			GetModuleHandleA("d3d11.dll") != nullptr,
+			GetModuleHandleA("dxgi.dll") != nullptr);
 
 		WNDCLASSEXA wc{};
 		wc.cbSize = sizeof(wc);
