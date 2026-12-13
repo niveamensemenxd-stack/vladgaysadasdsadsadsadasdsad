@@ -34,6 +34,7 @@ cbuffer Frame : register(b0)
     float4 v2;
     float4 v3;
     float4 viewport;
+    float4 inv_size;
 };
 
 cbuffer Cham : register(b13)
@@ -42,43 +43,49 @@ cbuffer Cham : register(b13)
     float4 glow;
     float time;
     int mode;
-    float depth_scale;
-    float depth_bias;
+    float opacity;
+    float3 pad;
 };
 
 struct VSIn
 {
     float3 pos : POSITION;
+    float3 nrm : NORMAL;
 };
 
 struct VSOut
 {
     float4 pos : SV_POSITION;
+    float3 nrm : TEXCOORD0;
+    float3 wpos : TEXCOORD1;
 };
 
 VSOut vs_main(VSIn i)
 {
+    // rX = rotation row X * part size; inv_size undoes the scale for normals
     float3 lp = i.pos;
     float3 wp = float3(dot(r0.xyz, lp), dot(r1.xyz, lp), dot(r2.xyz, lp)) + wpos.xyz;
-    float4 w = float4(wp, 1.0);
+
+    float3 nl = i.nrm * inv_size.xyz;
+    float3 wn = float3(
+        dot(r0.xyz * inv_size.xyz, nl),
+        dot(r1.xyz * inv_size.xyz, nl),
+        dot(r2.xyz * inv_size.xyz, nl));
+
     VSOut o;
-    o.pos = float4(dot(v0, w), dot(v1, w), dot(v2, w), dot(v3, w));
+    o.pos = float4(dot(v0, float4(wp, 1.0)), dot(v1, float4(wp, 1.0)),
+                   dot(v2, float4(wp, 1.0)), dot(v3, float4(wp, 1.0)));
     o.pos.x *= viewport.x;
     o.pos.y *= viewport.y;
+    o.nrm = float3(dot(v0.xyz, wn), dot(v1.xyz, wn), dot(v2.xyz, wn));
+    o.wpos = wp;
     return o;
 }
 
 struct Out
 {
     float4 c : SV_TARGET;
-    float z : SV_DEPTH;
 };
-
-float3 screen_normal(float4 pos)
-{
-    float2 g = float2(ddx(pos.w), ddy(pos.w)) / max(abs(pos.w), 1e-6) * 480.0;
-    return normalize(float3(g, 1.0));
-}
 
 float hash21(float2 p)
 {
@@ -118,93 +125,86 @@ float3 hue_rot(float3 c, float h)
     return c * cos(h) + cross(k, c) * sin(h) + k * dot(k, c) * (1.0 - cos(h));
 }
 
-float3 lit(float3 fill, float3 N, float amb, float k)
-{
-    return fill * (amb + saturate(dot(N, normalize(float3(0.45, -0.70, 0.55)))) * k);
-}
-
-float3 spec(float3 fill, float3 N, float amb, float k, float p)
-{
-    float3 L = normalize(float3(0.50, -0.80, 0.35));
-    float3 H = normalize(L + float3(0.0, 0.0, 1.0));
-    return fill * (amb + saturate(dot(N, L)) * k) + pow(saturate(dot(N, H)), p);
-}
-
 void add_glow(inout float3 c, inout float a, float mask)
 {
     float w = saturate(mask) * glow.a;
     float t = w / (1.0 + w);
     c = lerp(c, glow.rgb, t);
-    c += glow.rgb * t * t * 0.75;
-    a = saturate(a + t * (1.0 - a) * 0.9);
+    c += glow.rgb * t * t * 0.65;
+    a = saturate(a + t * (1.0 - a) * 0.85);
 }
 
-Out ps_main(float4 pos : SV_POSITION)
+Out ps_main(VSOut i)
 {
+    float3 N = normalize(i.nrm);
     float3 fill = color.rgb;
-    float a = color.a;
-    float3 N = screen_normal(pos);
-    float rim = saturate(1.0 - saturate(N.z));
-    float rp = pow(abs(rim), 2.4);
-    float edge = saturate(length(fwidth(N)) * 2.2);
-    float3 N5 = normalize(round(N * 5.0) / 5.0);
-    float fe5 = saturate(length(fwidth(N5)) * 3.2);
-    float2 uv = pos.xy;
+    float a = opacity;
+    float ndl = saturate(dot(N, normalize(float3(0.40, -0.62, 0.68))));
+    float rim = saturate(1.0 - abs(N.z));
+    float2 uv = i.wpos.xy + i.wpos.z;
     float3 c = fill;
-    float gmask = rp * 0.55 + edge * 0.75;
+    float gmask = 0.0;
 
     switch (mode)
     {
-    case 0:
-        gmask = rp * 0.55 + edge * 0.8;
+    case 0: // flat - solid fill, faint face shading, opaque
+        c = fill * (0.84 + ndl * 0.16);
+        gmask = 0.0;
         break;
-    case 1:
-        c = lit(fill, N, 0.32, 0.68);
-        gmask = pow(abs(rim), 2.0) * 0.7 + edge * 0.55;
+    case 1: // lit
+        c = fill * (0.30 + ndl * 0.78);
+        gmask = rim * 0.20;
         break;
-    case 2:
-        c = fill * (0.38 + saturate(N.y) * 0.35);
-        gmask = edge * 0.7;
+    case 2: // clay
+        c = fill * (0.34 + saturate(N.y * 0.5 + 0.5) * 0.60);
+        gmask = 0.0;
         break;
-    case 3:
-        c = fill * (0.18 + pow(abs(rim), 1.2) * 0.55);
-        a *= saturate(0.10 + pow(abs(rim), 1.2) * 0.9);
-        gmask = pow(abs(rim), 1.2) * 0.85 + edge * 0.55;
+    case 3: // glass
+        c = fill * (0.22 + rim * 0.55);
+        a *= saturate(0.16 + rim * 0.90);
+        gmask = rim * 0.35;
         break;
-    case 4:
-        c = spec(fill, N, 0.16, 0.45, 64.0);
-        a *= saturate(0.18 + rim * 0.7);
-        gmask = pow(abs(rim), 1.5) * 0.9 + edge * 0.6;
-        break;
-    case 5:
-        c = fill * (0.22 + saturate(N.y * 0.4 + 0.2));
-        a *= saturate(0.30 + rim * 0.55);
-        gmask = pow(abs(rim), 1.35) * 0.8 + fe5 * 0.75;
-        break;
-    case 6:
-        c = hue_rot(fill, rim * 4.0 + edge * 2.0);
-        a *= saturate(0.20 + rim * 0.65);
-        gmask = pow(abs(rim), 1.4) * 0.8;
-        break;
-    case 7:
+    case 4: // crystal
     {
-        float n = fbm2(uv * 0.010 + float2(0.0, -time * 0.40));
-        n = fbm2(uv * 0.016 + n * 1.4 + time * 0.12);
-        float flame = smoothstep(0.30, 0.75, n);
-        c = fill * (0.14 + flame * 0.22);
-        gmask = flame * 0.9 + rp * 0.35;
+        float3 L = normalize(float3(0.42, -0.66, 0.62));
+        float3 H = normalize(L + float3(0.0, 0.0, 1.0));
+        c = fill * (0.14 + ndl * 0.42) + pow(saturate(dot(N, H)), 48.0) * 0.85;
+        a *= saturate(0.38 + rim * 0.62);
+        gmask = rim * 0.45;
     }
         break;
-    default:
-        c = fill * (0.12 + pow(abs(rim), 0.8) * 0.2);
-        gmask = pow(abs(rim), 0.9) * 0.95 + edge * 0.4;
+    case 5: // ice
+    {
+        float n = fbm2(uv * 0.045 + time * 0.05);
+        c = lerp(fill, float3(0.86, 0.94, 1.0), n * 0.35) * (0.30 + ndl * 0.70);
+        a *= saturate(0.42 + rim * 0.58);
+        gmask = rim * 0.30 + n * 0.20;
+    }
+        break;
+    case 6: // prism
+        c = hue_rot(fill, rim * 3.4 + ndl * 1.2);
+        a *= saturate(0.55 + rim * 0.45);
+        gmask = rim * 0.30;
+        break;
+    case 7: // heat
+    {
+        float n = fbm2(uv * 0.030 + float2(0.0, -time * 0.35));
+        n = fbm2(uv * 0.055 + n * 1.3 + time * 0.10);
+        float flame = smoothstep(0.28, 0.80, n);
+        c = lerp(fill, float3(1.0, 0.45, 0.08), flame * 0.55) * (0.55 + flame * 0.65);
+        gmask = flame * 0.55;
+    }
+        break;
+    default: // core
+        c = fill * (0.22 + rim * 0.35);
+        gmask = rim * 0.85;
         break;
     }
 
     add_glow(c, a, gmask);
+
     Out o;
     o.c = float4(saturate(c), saturate(a));
-    o.z = saturate(pos.z * depth_scale + depth_bias);
     return o;
 }
 )HLSL";
@@ -220,7 +220,9 @@ Out ps_main(float4 pos : SV_POSITION)
 			float v2[4];
 			float v3[4];
 			float viewport[4];
+			float inv_size[4];
 		};
+		static_assert(sizeof(frame_cb) % 16 == 0, "frame cbuffer must be 16-byte aligned");
 
 		struct style_cb
 		{
@@ -228,14 +230,15 @@ Out ps_main(float4 pos : SV_POSITION)
 			float glow[4];
 			float time;
 			int mode;
-			float depth_scale;
-			float depth_bias;
+			float opacity;
+			float pad[5];
 		};
-		static_assert(sizeof(style_cb) == 48, "style cbuffer must match HLSL layout");
+		static_assert(sizeof(style_cb) == 64, "style cbuffer must match HLSL layout");
 
 		struct vertex
 		{
 			float x, y, z;
+			float nx, ny, nz;
 		};
 
 		struct gpu_mesh
@@ -343,9 +346,11 @@ Out ps_main(float4 pos : SV_POSITION)
 				const D3D11_INPUT_ELEMENT_DESC desc[] = {
 					{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
 						D3D11_INPUT_PER_VERTEX_DATA, 0 },
+					{ "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12,
+						D3D11_INPUT_PER_VERTEX_DATA, 0 },
 				};
 				ok = SUCCEEDED(device->CreateInputLayout(
-					desc, 1, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+					desc, 2, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
 					&g.layout));
 			}
 
@@ -439,19 +444,28 @@ Out ps_main(float4 pos : SV_POSITION)
 
 		void build_box(gpu_mesh& m)
 		{
-			const vertex verts[8] = {
-				{ -0.5f, -0.5f, -0.5f }, { 0.5f, -0.5f, -0.5f },
-				{ -0.5f,  0.5f, -0.5f }, { 0.5f,  0.5f, -0.5f },
-				{ -0.5f, -0.5f,  0.5f }, { 0.5f, -0.5f,  0.5f },
-				{ -0.5f,  0.5f,  0.5f }, { 0.5f,  0.5f,  0.5f },
+			// 24 verts, 6 flat per-face normals so every cube side shades as one block
+			const vertex verts[24] = {
+				{ -0.5f, -0.5f, -0.5f, -1, 0, 0 }, { -0.5f, -0.5f,  0.5f, -1, 0, 0 },
+				{ -0.5f,  0.5f,  0.5f, -1, 0, 0 }, { -0.5f,  0.5f, -0.5f, -1, 0, 0 },
+				{  0.5f, -0.5f,  0.5f,  1, 0, 0 }, {  0.5f, -0.5f, -0.5f,  1, 0, 0 },
+				{  0.5f,  0.5f, -0.5f,  1, 0, 0 }, {  0.5f,  0.5f,  0.5f,  1, 0, 0 },
+				{ -0.5f, -0.5f, -0.5f, 0, -1, 0 }, {  0.5f, -0.5f, -0.5f, 0, -1, 0 },
+				{  0.5f, -0.5f,  0.5f, 0, -1, 0 }, { -0.5f, -0.5f,  0.5f, 0, -1, 0 },
+				{ -0.5f,  0.5f,  0.5f, 0,  1, 0 }, {  0.5f,  0.5f,  0.5f, 0,  1, 0 },
+				{  0.5f,  0.5f, -0.5f, 0,  1, 0 }, { -0.5f,  0.5f, -0.5f, 0,  1, 0 },
+				{ -0.5f, -0.5f, -0.5f, 0, 0, -1 }, { -0.5f,  0.5f, -0.5f, 0, 0, -1 },
+				{  0.5f,  0.5f, -0.5f, 0, 0, -1 }, {  0.5f, -0.5f, -0.5f, 0, 0, -1 },
+				{ -0.5f, -0.5f,  0.5f, 0, 0,  1 }, {  0.5f, -0.5f,  0.5f, 0, 0,  1 },
+				{  0.5f,  0.5f,  0.5f, 0, 0,  1 }, { -0.5f,  0.5f,  0.5f, 0, 0,  1 },
 			};
 			const std::uint32_t idx[36] = {
-				0, 1, 2, 2, 1, 3,
-				4, 6, 5, 5, 6, 7,
-				0, 4, 1, 1, 4, 5,
-				2, 3, 6, 6, 3, 7,
-				0, 2, 4, 4, 2, 6,
-				1, 5, 3, 3, 5, 7,
+				0, 1, 2, 0, 2, 3,
+				4, 5, 6, 4, 6, 7,
+				8, 9, 10, 8, 10, 11,
+				12, 13, 14, 12, 14, 15,
+				16, 17, 18, 16, 18, 19,
+				20, 21, 22, 20, 22, 23,
 			};
 
 			D3D11_BUFFER_DESC bd{};
@@ -477,32 +491,55 @@ Out ps_main(float4 pos : SV_POSITION)
 
 		bool build_from_mesh(const meshparser::parsed_mesh& mesh, gpu_mesh& m)
 		{
-			constexpr std::size_t k_max_faces = 24000;
+			constexpr std::size_t k_max_faces = 20000;
 			if (mesh.vertices.empty() || mesh.faces.empty())
 				return false;
-
-			std::vector<vertex> verts;
-			verts.reserve(mesh.vertices.size());
-			for (const auto& v : mesh.vertices)
-				verts.push_back({ v.position.x, v.position.y, v.position.z });
 
 			const std::size_t face_count = mesh.faces.size() < k_max_faces
 				? mesh.faces.size() : k_max_faces;
 
-			std::vector<std::uint32_t> idx;
-			idx.reserve(face_count * 3);
+			std::vector<vertex> verts;
+			verts.reserve(face_count * 3);
+
 			for (std::size_t i = 0; i < face_count; ++i)
 			{
 				const auto& f = mesh.faces[i];
-				if (f.a >= verts.size() || f.b >= verts.size() || f.c >= verts.size())
+				if (f.a >= mesh.vertices.size() || f.b >= mesh.vertices.size() ||
+					f.c >= mesh.vertices.size())
 					continue;
-				idx.push_back(f.a);
-				idx.push_back(f.b);
-				idx.push_back(f.c);
+
+				const auto& pa = mesh.vertices[f.a].position;
+				const auto& pb = mesh.vertices[f.b].position;
+				const auto& pc = mesh.vertices[f.c].position;
+
+				const float e1x = pb.x - pa.x, e1y = pb.y - pa.y, e1z = pb.z - pa.z;
+				const float e2x = pc.x - pa.x, e2y = pc.y - pa.y, e2z = pc.z - pa.z;
+				float nx = e1y * e2z - e1z * e2y;
+				float ny = e1z * e2x - e1x * e2z;
+				float nz = e1x * e2y - e1y * e2x;
+				const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+				if (len > 1e-9f)
+				{
+					nx /= len; ny /= len; nz /= len;
+				}
+				else
+				{
+					nx = mesh.vertices[f.a].normal.x;
+					ny = mesh.vertices[f.a].normal.y;
+					nz = mesh.vertices[f.a].normal.z;
+				}
+
+				verts.push_back({ pa.x, pa.y, pa.z, nx, ny, nz });
+				verts.push_back({ pb.x, pb.y, pb.z, nx, ny, nz });
+				verts.push_back({ pc.x, pc.y, pc.z, nx, ny, nz });
 			}
 
-			if (idx.empty())
+			if (verts.size() < 3)
 				return false;
+
+			std::vector<std::uint32_t> idx(verts.size());
+			for (std::size_t i = 0; i < idx.size(); ++i)
+				idx[i] = static_cast<std::uint32_t>(i);
 
 			D3D11_BUFFER_DESC bd{};
 			bd.Usage = D3D11_USAGE_IMMUTABLE;
@@ -545,6 +582,69 @@ Out ps_main(float4 pos : SV_POSITION)
 			return &slot;
 		}
 
+		struct saved_state
+		{
+			ID3D11RenderTargetView* rtv = nullptr;
+			ID3D11DepthStencilView* dsv = nullptr;
+			ID3D11BlendState* blend = nullptr;
+			float blend_factor[4]{};
+			UINT sample_mask = 0;
+			ID3D11DepthStencilState* dss = nullptr;
+			UINT stencil_ref = 0;
+			ID3D11RasterizerState* raster = nullptr;
+			UINT viewport_count = 0;
+			D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+			ID3D11InputLayout* layout = nullptr;
+			D3D11_PRIMITIVE_TOPOLOGY topology{};
+			ID3D11VertexShader* vs = nullptr;
+			ID3D11PixelShader* ps = nullptr;
+			ID3D11Buffer* frame_cb = nullptr;
+			ID3D11Buffer* style_cb = nullptr;
+
+			void capture(ID3D11DeviceContext* ctx)
+			{
+				ctx->OMGetRenderTargets(1, &rtv, &dsv);
+				ctx->OMGetBlendState(&blend, blend_factor, &sample_mask);
+				ctx->OMGetDepthStencilState(&dss, &stencil_ref);
+				ctx->RSGetState(&raster);
+				viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+				ctx->RSGetViewports(&viewport_count, viewports);
+				ctx->IAGetInputLayout(&layout);
+				ctx->IAGetPrimitiveTopology(&topology);
+				ctx->VSGetShader(&vs, nullptr, nullptr);
+				ctx->PSGetShader(&ps, nullptr, nullptr);
+				ctx->VSGetConstantBuffers(0, 1, &frame_cb);
+				ctx->PSGetConstantBuffers(13, 1, &style_cb);
+			}
+
+			void restore(ID3D11DeviceContext* ctx)
+			{
+				ctx->OMSetRenderTargets(1, &rtv, dsv);
+				ctx->OMSetBlendState(blend, blend_factor, sample_mask);
+				ctx->OMSetDepthStencilState(dss, stencil_ref);
+				ctx->RSSetState(raster);
+				ctx->RSSetViewports(viewport_count, viewports);
+				ctx->IASetInputLayout(layout);
+				ctx->IASetPrimitiveTopology(topology);
+				ctx->VSSetShader(vs, nullptr, 0);
+				ctx->PSSetShader(ps, nullptr, 0);
+				ctx->VSSetConstantBuffers(0, 1, &frame_cb);
+				ctx->PSSetConstantBuffers(13, 1, &style_cb);
+
+				if (rtv) rtv->Release();
+				if (dsv) dsv->Release();
+				if (blend) blend->Release();
+				if (dss) dss->Release();
+				if (raster) raster->Release();
+				if (layout) layout->Release();
+				if (vs) vs->Release();
+				if (ps) ps->Release();
+				if (frame_cb) frame_cb->Release();
+				if (style_cb) style_cb->Release();
+				*this = {};
+			}
+		};
+
 		void draw_part(gpu_mesh* mesh, rbx::primitive_t& prim)
 		{
 			if (!mesh || !mesh->index_count)
@@ -553,6 +653,8 @@ Out ps_main(float4 pos : SV_POSITION)
 			const math::matrix3 rot = prim.get_rotation();
 			const math::vector3 size = prim.get_size();
 			const math::vector3 pos = prim.get_position();
+			if (size.x < 1e-4f || size.y < 1e-4f || size.z < 1e-4f)
+				return;
 
 			frame_cb fc{};
 			fc.r0[0] = rot.m[0][0] * size.x;
@@ -572,6 +674,10 @@ Out ps_main(float4 pos : SV_POSITION)
 			std::memcpy(fc.v2, g_frame_view.v2, sizeof(fc.v2));
 			std::memcpy(fc.v3, g_frame_view.v3, sizeof(fc.v3));
 			std::memcpy(fc.viewport, g_frame_view.viewport, sizeof(fc.viewport));
+			fc.inv_size[0] = 1.f / size.x;
+			fc.inv_size[1] = 1.f / size.y;
+			fc.inv_size[2] = 1.f / size.z;
+			fc.inv_size[3] = 1.f;
 
 			D3D11_MAPPED_SUBRESOURCE mapped{};
 			if (SUCCEEDED(g.context->Map(g.frame_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -634,8 +740,9 @@ Out ps_main(float4 pos : SV_POSITION)
 		style.mode = settings::visuals::native_mode;
 		if (style.mode < 0) style.mode = 0;
 		if (style.mode > 8) style.mode = 8;
-		style.depth_scale = 1.f;
-		style.depth_bias = 0.f;
+		style.opacity = settings::visuals::native_alpha;
+		if (style.opacity < 0.f) style.opacity = 0.f;
+		if (style.opacity > 1.f) style.opacity = 1.f;
 
 		D3D11_MAPPED_SUBRESOURCE mapped{};
 		if (SUCCEEDED(context->Map(g.style_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -660,6 +767,9 @@ Out ps_main(float4 pos : SV_POSITION)
 		g_frame_view.viewport[2] = 0.f;
 		g_frame_view.viewport[3] = 0.f;
 
+		saved_state saved;
+		saved.capture(context);
+
 		D3D11_VIEWPORT vp{};
 		vp.Width = static_cast<float>(width);
 		vp.Height = static_cast<float>(height);
@@ -672,15 +782,14 @@ Out ps_main(float4 pos : SV_POSITION)
 		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		context->VSSetShader(g.vs, nullptr, 0);
 		context->PSSetShader(g.ps, nullptr, 0);
-		context->PSSetConstantBuffers(13, 1, &g.style_cb);
 		context->VSSetConstantBuffers(0, 1, &g.frame_cb);
+		context->PSSetConstantBuffers(13, 1, &g.style_cb);
 		context->RSSetState(g.raster);
 
 		const float blend_factor[4]{ 0.f, 0.f, 0.f, 0.f };
 		context->OMSetBlendState(g.blend, blend_factor, 0xffffffff);
 		context->OMSetDepthStencilState(
 			settings::visuals::native_xray ? g.depth_off : g.depth_on, 0);
-		context->PSSetShaderResources(0, 0, nullptr);
 
 		auto draw_entity = [&](const cache::entity_t& entity)
 		{
@@ -757,8 +866,6 @@ Out ps_main(float4 pos : SV_POSITION)
 			}
 		}
 
-		context->OMSetRenderTargets(0, nullptr, nullptr);
-		context->OMSetDepthStencilState(nullptr, 0);
-		context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+		saved.restore(context);
 	}
 }

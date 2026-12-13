@@ -2558,6 +2558,7 @@ namespace
 				c.check("vp_natglow", "Glow", &settings::visuals::native_glow, rg);
 				c.color("vp_natglowcol", "Glow colour", settings::visuals::native_glow_color, rg);
 				c.slider("vp_natglowstr", "Glow power", &settings::visuals::native_glow_strength, 0.f, 3.f, sg);
+				c.slider("vp_natalpha", "Opacity", &settings::visuals::native_alpha, 0.1f, 1.f, sg);
 				c.check("vp_natxray", "Through walls", &settings::visuals::native_xray, rg);
 				c.check("vp_natnpc", "Include NPCs", &settings::visuals::native_npcs, 0.f);
 			}

@@ -118,7 +118,7 @@ bool render_t::create_window()
 	RegisterClassExA(&detail->window_class);
 
 	detail->window = CreateWindowExA(
-		WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+		WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
 		detail->window_class.lpszClassName,
 		"T4",
 		WS_POPUP,
@@ -137,25 +137,10 @@ bool render_t::create_window()
 		return false;
 	}
 
-	SetLayeredWindowAttributes(detail->window, RGB(0, 0, 0), BYTE(255), LWA_ALPHA);
-
-	RECT client_area{};
-	RECT window_area{};
-
-	GetClientRect(detail->window, &client_area);
-	GetWindowRect(detail->window, &window_area);
-
-	POINT diff{};
-	ClientToScreen(detail->window, &diff);
-
-	MARGINS margins
-	{
-		window_area.left + (diff.x - window_area.left),
-		window_area.top + (diff.y - window_area.top),
-		window_area.right,
-		window_area.bottom,
-	};
-
+	// Client-area glass. Positive margins only draw a themed frame inward on
+	// Win10 and leave the swapchain background opaque, so use the full-client
+	// negative margin that DWM composites on both Win10 and Win11.
+	MARGINS margins{ -1, -1, -1, -1 };
 	DwmExtendFrameIntoClientArea(detail->window, &margins);
 
 	ShowWindow(detail->window, SW_SHOW);
@@ -381,7 +366,7 @@ void render_t::start_render()
 		}
 		else
 		{
-			SetWindowLong(detail->window, GWL_EXSTYLE, WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_LAYERED);
+			SetWindowLong(detail->window, GWL_EXSTYLE, WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST);
 		}
 	}
 }

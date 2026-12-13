@@ -476,6 +476,7 @@ namespace config
 		write_bool(ss, "native_glow", settings::visuals::native_glow);
 		write_color(ss, "native_glow_color", settings::visuals::native_glow_color);
 		write_float(ss, "native_glow_strength", settings::visuals::native_glow_strength);
+		write_float(ss, "native_alpha", settings::visuals::native_alpha);
 		write_bool(ss, "native_npcs", settings::visuals::native_npcs);
 		write_bool(ss, "native_xray", settings::visuals::native_xray);
 		write_bool(ss, "exp_chams_enabled", settings::experimental::chams_enabled);
@@ -902,9 +903,10 @@ namespace config
 		settings::visuals::chams_fill_enabled = true;
 		settings::visuals::chams_outline_enabled = true;
 		settings::visuals::native_mode = 0;
-		settings::visuals::native_glow = true;
+		settings::visuals::native_glow = false;
 		settings::visuals::native_glow_color[0] = 1.f; settings::visuals::native_glow_color[1] = 1.f; settings::visuals::native_glow_color[2] = 1.f; settings::visuals::native_glow_color[3] = 0.35f;
 		settings::visuals::native_glow_strength = 1.f;
+		settings::visuals::native_alpha = 1.f;
 		settings::visuals::native_npcs = false;
 		settings::visuals::native_xray = true;
 		settings::experimental::chams_enabled = false;
@@ -1292,6 +1294,7 @@ settings::silentaim::enable_prediction = read_bool(silentaim_section, "enable_pr
 			settings::visuals::native_glow = read_bool(visuals_section, "native_glow", settings::visuals::native_glow);
 			read_color(visuals_section, "native_glow_color", settings::visuals::native_glow_color);
 			settings::visuals::native_glow_strength = read_float(visuals_section, "native_glow_strength", settings::visuals::native_glow_strength);
+			settings::visuals::native_alpha = read_float(visuals_section, "native_alpha", settings::visuals::native_alpha);
 			settings::visuals::native_npcs = read_bool(visuals_section, "native_npcs", settings::visuals::native_npcs);
 			settings::visuals::native_xray = read_bool(visuals_section, "native_xray", settings::visuals::native_xray);
 			settings::experimental::chams_enabled = read_bool(visuals_section, "exp_chams_enabled", settings::experimental::chams_enabled);

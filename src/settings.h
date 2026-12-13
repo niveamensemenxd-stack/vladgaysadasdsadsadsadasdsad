@@ -296,9 +296,10 @@ namespace settings
 
 		// native D3D11 chams (overlay device, custom HLSL)
 		inline int native_mode{ 0 };
-		inline bool native_glow{ true };
+		inline bool native_glow{ false };
 		inline float native_glow_color[4]{ 1.f, 1.f, 1.f, 0.35f };
 		inline float native_glow_strength{ 1.f };
+		inline float native_alpha{ 1.f };
 		inline bool native_npcs{ false };
 		inline bool native_xray{ true };
 
