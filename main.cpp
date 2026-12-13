@@ -281,7 +281,14 @@ int main()
         return 1;
     }
 
-    native_chams::install_d3d11_hook();
+    try
+    {
+        native_chams::install_d3d11_hook();
+    }
+    catch (...)
+    {
+        printf("d3d11 hook install failed\n");
+    }
 
     if (!Menu::Initialize(render->detail->window, render->detail->device, render->detail->device_context))
     {

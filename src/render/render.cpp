@@ -118,6 +118,7 @@ bool render_t::create_window()
 	detail->window_class.lpszClassName = "T4";
 	detail->window_class.hInstance = GetModuleHandleA(0);
 	detail->window_class.lpfnWndProc = wnd_proc;
+	detail->window_class.hCursor = LoadCursorA(nullptr, IDC_ARROW);
 
 	RegisterClassExA(&detail->window_class);
 
@@ -328,6 +329,29 @@ void render_t::destroy_imgui()
 	imgui_initialized = false;
 }
 
+namespace
+{
+	// The game owns mouse capture and raw input, so WM_MOUSEMOVE never reaches
+	// our window. Feed ImGui from the global cursor/button state instead.
+	void feed_overlay_input(HWND hwnd)
+	{
+		ImGuiIO& io = ImGui::GetIO();
+
+		POINT cursor{};
+		if (GetCursorPos(&cursor))
+		{
+			ScreenToClient(hwnd, &cursor);
+			io.AddMousePosEvent(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
+		}
+
+		static const int buttons[5] = {
+			VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2
+		};
+		for (int i = 0; i < 5; ++i)
+			io.AddMouseButtonEvent(i, (GetAsyncKeyState(buttons[i]) & 0x8000) != 0);
+	}
+}
+
 void render_t::start_render()
 {
 	MSG msg;
@@ -347,6 +371,20 @@ void render_t::start_render()
 
 	ImGui_ImplDX11_NewFrame();
 	ImGui_ImplWin32_NewFrame();
+
+	if (running)
+	{
+		// Roblox clips + hides the cursor while mouselocked; undo that so the
+		// menu is actually usable, and drive ImGui from global input.
+		ClipCursor(nullptr);
+		for (int i = 0; i < 8; ++i)
+		{
+			if (ShowCursor(TRUE) >= 0)
+				break;
+		}
+		feed_overlay_input(detail->window);
+	}
+
 	ImGui::NewFrame();
 
 	esp_font = (settings::visuals::esp_font == 0) ? esp_font_tahoma : esp_font_sp7;

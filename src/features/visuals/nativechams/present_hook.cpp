@@ -18,11 +18,14 @@ namespace native_chams
 	namespace
 	{
 		using present_fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+		using present1_fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT,
+			const DXGI_PRESENT_PARAMETERS*);
 		using resize_fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT,
 			UINT, DXGI_FORMAT, UINT);
 
 		constexpr UINT k_present_index = 8;
 		constexpr UINT k_resize_index = 13;
+		constexpr UINT k_present1_index = 22;
 
 		struct swap_entry
 		{
@@ -34,7 +37,9 @@ namespace native_chams
 		};
 
 		std::mutex g_hook_mtx;
+		std::mutex g_install_mtx;
 		std::unordered_map<void**, present_fn> g_present_orig;
+		std::unordered_map<void**, present1_fn> g_present1_orig;
 		std::unordered_map<void**, resize_fn> g_resize_orig;
 		std::unordered_map<IDXGISwapChain*, swap_entry> g_swaps;
 		std::atomic<long long> g_last_present_ms{ 0 };
@@ -130,6 +135,19 @@ namespace native_chams
 			return &slot;
 		}
 
+		void render_guarded(swap_entry* entry, UINT width, UINT height)
+		{
+			// No destructible objects in this frame: SEH wrapper is legal here.
+			__try
+			{
+				render_device(entry->device, entry->context, entry->rtv, width, height);
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+				// A fault in the chams pass must never take the game down.
+			}
+		}
+
 		HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain* swap, UINT sync_interval,
 			UINT flags)
 		{
@@ -150,12 +168,42 @@ namespace native_chams
 				if (swap_entry* entry = acquire_target(swap, width, height))
 				{
 					g_last_present_ms.store(now_ms());
-					render_device(entry->device, entry->context, entry->rtv, width, height);
+					render_guarded(entry, width, height);
 				}
 			}
 
 			if (original)
 				return original(swap, sync_interval, flags);
+
+			return S_OK;
+		}
+
+		HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain* swap, UINT sync_interval,
+			UINT flags, const DXGI_PRESENT_PARAMETERS* params)
+		{
+			void** vtbl = *reinterpret_cast<void***>(swap);
+			present1_fn original = nullptr;
+			{
+				std::lock_guard<std::mutex> lock(g_hook_mtx);
+				auto it = g_present1_orig.find(vtbl);
+				if (it != g_present1_orig.end())
+					original = it->second;
+			}
+
+			if (original)
+			{
+				std::lock_guard<std::mutex> lock(g_hook_mtx);
+				UINT width = 0;
+				UINT height = 0;
+				if (swap_entry* entry = acquire_target(swap, width, height))
+				{
+					g_last_present_ms.store(now_ms());
+					render_guarded(entry, width, height);
+				}
+			}
+
+			if (original)
+				return original(swap, sync_interval, flags, params);
 
 			return S_OK;
 		}
@@ -200,7 +248,7 @@ namespace native_chams
 			return true;
 		}
 
-		void patch_interface(void* iface)
+		void patch_interface(void* iface, bool extended)
 		{
 			if (!iface)
 				return;
@@ -215,16 +263,24 @@ namespace native_chams
 
 			void* present_original = nullptr;
 			void* resize_original = nullptr;
+			void* present1_original = nullptr;
 			if (!patch_slot(vtbl, k_present_index,
 				reinterpret_cast<void*>(&present_hook), &present_original))
 				return;
 			patch_slot(vtbl, k_resize_index,
 				reinterpret_cast<void*>(&resize_hook), &resize_original);
+			// Present1 exists only on IDXGISwapChain1 and newer vtables; writing
+			// past the end of the base vtable would corrupt .rdata.
+			if (extended)
+				patch_slot(vtbl, k_present1_index,
+					reinterpret_cast<void*>(&present1_hook), &present1_original);
 
 			std::lock_guard<std::mutex> lock(g_hook_mtx);
 			g_present_orig[vtbl] = reinterpret_cast<present_fn>(present_original);
 			if (resize_original)
 				g_resize_orig[vtbl] = reinterpret_cast<resize_fn>(resize_original);
+			if (present1_original)
+				g_present1_orig[vtbl] = reinterpret_cast<present1_fn>(present1_original);
 		}
 	}
 
@@ -236,9 +292,12 @@ namespace native_chams
 
 	bool install_d3d11_hook()
 	{
-		std::lock_guard<std::mutex> lock(g_hook_mtx);
-		if (g_installed)
-			return true;
+		std::lock_guard<std::mutex> install_lock(g_install_mtx);
+		{
+			std::lock_guard<std::mutex> lock(g_hook_mtx);
+			if (g_installed)
+				return true;
+		}
 
 		WNDCLASSEXA wc{};
 		wc.cbSize = sizeof(wc);
@@ -286,7 +345,7 @@ namespace native_chams
 			return false;
 		}
 
-		patch_interface(swap);
+		patch_interface(swap, false);
 
 		const IID* iids[] = {
 			&__uuidof(IDXGISwapChain1),
@@ -299,12 +358,15 @@ namespace native_chams
 			void* queried = nullptr;
 			if (SUCCEEDED(swap->QueryInterface(*iid, &queried)) && queried)
 			{
-				patch_interface(queried);
+				patch_interface(queried, true);
 				reinterpret_cast<IUnknown*>(queried)->Release();
 			}
 		}
 
-		g_installed = true;
+		{
+			std::lock_guard<std::mutex> lock(g_hook_mtx);
+			g_installed = true;
+		}
 
 		swap->Release();
 		if (context) context->Release();
