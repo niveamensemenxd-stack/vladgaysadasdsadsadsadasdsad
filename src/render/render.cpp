@@ -90,6 +90,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		break;
 	case WM_CLOSE:
 		return 0;
+	case WM_MOUSEACTIVATE:
+		// Never steal focus from the game: clicks land on the menu, W/A/S/D
+		// keep going to Roblox.
+		return MA_NOACTIVATE;
 	}
 
 	return DefWindowProcA(hwnd, msg, wParam, lParam);
@@ -118,7 +122,7 @@ bool render_t::create_window()
 	RegisterClassExA(&detail->window_class);
 
 	detail->window = CreateWindowExA(
-		WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+		WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
 		detail->window_class.lpszClassName,
 		"T4",
 		WS_POPUP,
@@ -143,7 +147,7 @@ bool render_t::create_window()
 	MARGINS margins{ -1, -1, -1, -1 };
 	DwmExtendFrameIntoClientArea(detail->window, &margins);
 
-	ShowWindow(detail->window, SW_SHOW);
+	ShowWindow(detail->window, SW_SHOWNA);
 	UpdateWindow(detail->window);
 
 	return true;
@@ -360,14 +364,14 @@ void render_t::start_render()
 	{
 		running = !running;
 
-		if (running)
-		{
-			SetWindowLong(detail->window, GWL_EXSTYLE, WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT);
-		}
-		else
-		{
-			SetWindowLong(detail->window, GWL_EXSTYLE, WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST);
-		}
+		// Menu open -> swallow clicks so ImGui can use them.
+		// Menu closed -> click-through everything to the game.
+		const LONG_PTR style = running
+			? (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE)
+			: (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE);
+		SetWindowLongPtrA(detail->window, GWL_EXSTYLE, style);
+		SetWindowPos(detail->window, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 	}
 }
 
@@ -394,8 +398,13 @@ void render_t::end_render()
 		target_height = static_cast<std::uint32_t>(display.y);
 	}
 
-	native_chams::render(detail->device, detail->device_context,
-		detail->render_target_view, target_width, target_height);
+	// Chams belong to the game's own swapchain (Present hook). Only fall back to
+	// the overlay device when the game is not presenting through us.
+	if (!native_chams::game_present_recent())
+	{
+		native_chams::render_device(detail->device, detail->device_context,
+			detail->render_target_view, target_width, target_height);
+	}
 
 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 

@@ -229,6 +229,7 @@ copy /Y "$(ProjectDir)assets\fonts\Inter-Medium.ttf" "$(TargetDir)assets\fonts\I
     <ClCompile Include="src\features\silentaim\raycast\raycast_silent.cpp" />
     <ClCompile Include="src\features\esp\esp.cpp" />
     <ClCompile Include="src\features\visuals\nativechams\native_chams.cpp" />
+    <ClCompile Include="src\features\visuals\nativechams\present_hook.cpp" />
     <ClCompile Include="src\features\esp\parser\meshparser.cpp" />
     <ClCompile Include="src\features\explorer\explorer.cpp" />
     <ClCompile Include="src\features\lighting\fog\fog.cpp" />

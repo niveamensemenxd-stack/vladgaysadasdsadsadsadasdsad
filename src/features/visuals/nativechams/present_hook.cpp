@@ -1,0 +1,318 @@
+#include "native_chams.h"
+
+#include <d3d11.h>
+#include <dxgi1_5.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+
+namespace native_chams
+{
+	namespace
+	{
+		using present_fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+		using resize_fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT,
+			UINT, DXGI_FORMAT, UINT);
+
+		constexpr UINT k_present_index = 8;
+		constexpr UINT k_resize_index = 13;
+
+		struct swap_entry
+		{
+			ID3D11Device* device = nullptr;
+			ID3D11DeviceContext* context = nullptr;
+			ID3D11RenderTargetView* rtv = nullptr;
+			UINT width = 0;
+			UINT height = 0;
+		};
+
+		std::mutex g_hook_mtx;
+		std::unordered_map<void**, present_fn> g_present_orig;
+		std::unordered_map<void**, resize_fn> g_resize_orig;
+		std::unordered_map<IDXGISwapChain*, swap_entry> g_swaps;
+		std::atomic<long long> g_last_present_ms{ 0 };
+		bool g_installed = false;
+
+		long long now_ms()
+		{
+			return std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
+
+		bool is_overlay_window(HWND hwnd)
+		{
+			char name[64]{};
+			if (!hwnd || !GetClassNameA(hwnd, name, sizeof(name)))
+				return true;
+			return std::strcmp(name, "T4") == 0;
+		}
+
+		void release_swap_entry(swap_entry& e)
+		{
+			if (e.rtv) e.rtv->Release();
+			if (e.context) e.context->Release();
+			if (e.device) e.device->Release();
+			e = {};
+		}
+
+		swap_entry* acquire_target(IDXGISwapChain* swap, UINT& width, UINT& height)
+		{
+			DXGI_SWAP_CHAIN_DESC desc{};
+			if (FAILED(swap->GetDesc(&desc)))
+				return nullptr;
+			if (is_overlay_window(desc.OutputWindow))
+				return nullptr;
+
+			width = desc.BufferDesc.Width;
+			height = desc.BufferDesc.Height;
+
+			auto it = g_swaps.find(swap);
+			if (it != g_swaps.end() && it->second.rtv)
+			{
+				DXGI_SWAP_CHAIN_DESC current{};
+				if (SUCCEEDED(swap->GetDesc(&current)) &&
+					current.BufferDesc.Width == it->second.width &&
+					current.BufferDesc.Height == it->second.height)
+				{
+					width = it->second.width;
+					height = it->second.height;
+					return &it->second;
+				}
+				release_swap_entry(it->second);
+			}
+
+			swap_entry fresh{};
+			if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
+				reinterpret_cast<void**>(&fresh.device))) || !fresh.device)
+				return nullptr;
+
+			fresh.device->GetImmediateContext(&fresh.context);
+
+			ID3D11Texture2D* back_buffer = nullptr;
+			if (SUCCEEDED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+				reinterpret_cast<void**>(&back_buffer))) && back_buffer)
+			{
+				D3D11_TEXTURE2D_DESC td{};
+				back_buffer->GetDesc(&td);
+				fresh.width = td.Width;
+				fresh.height = td.Height;
+
+				if (FAILED(fresh.device->CreateRenderTargetView(back_buffer, nullptr,
+					&fresh.rtv)))
+				{
+					back_buffer->Release();
+					release_swap_entry(fresh);
+					return nullptr;
+				}
+				back_buffer->Release();
+			}
+
+			if (!fresh.rtv)
+			{
+				release_swap_entry(fresh);
+				return nullptr;
+			}
+
+			width = fresh.width;
+			height = fresh.height;
+
+			auto& slot = g_swaps[swap];
+			if (slot.rtv || slot.device)
+				release_swap_entry(slot);
+			slot = fresh;
+			return &slot;
+		}
+
+		HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain* swap, UINT sync_interval,
+			UINT flags)
+		{
+			void** vtbl = *reinterpret_cast<void***>(swap);
+			present_fn original = nullptr;
+			{
+				std::lock_guard<std::mutex> lock(g_hook_mtx);
+				auto it = g_present_orig.find(vtbl);
+				if (it != g_present_orig.end())
+					original = it->second;
+			}
+
+			if (original)
+			{
+				std::lock_guard<std::mutex> lock(g_hook_mtx);
+				UINT width = 0;
+				UINT height = 0;
+				if (swap_entry* entry = acquire_target(swap, width, height))
+				{
+					g_last_present_ms.store(now_ms());
+					render_device(entry->device, entry->context, entry->rtv, width, height);
+				}
+			}
+
+			if (original)
+				return original(swap, sync_interval, flags);
+
+			return S_OK;
+		}
+
+		HRESULT STDMETHODCALLTYPE resize_hook(IDXGISwapChain* swap, UINT buffer_count,
+			UINT width, UINT height, DXGI_FORMAT format, UINT swap_flags)
+		{
+			void** vtbl = *reinterpret_cast<void***>(swap);
+			resize_fn original = nullptr;
+			{
+				std::lock_guard<std::mutex> lock(g_hook_mtx);
+				auto it = g_resize_orig.find(vtbl);
+				if (it != g_resize_orig.end())
+					original = it->second;
+
+				auto sit = g_swaps.find(swap);
+				if (sit != g_swaps.end())
+					release_swap_entry(sit->second);
+			}
+
+			if (original)
+				return original(swap, buffer_count, width, height, format, swap_flags);
+
+			return S_OK;
+		}
+
+		bool patch_slot(void** vtbl, UINT index, void* replacement, void** original)
+		{
+			if (!vtbl || !replacement)
+				return false;
+
+			DWORD old_protect = 0;
+			void** slot = &vtbl[index];
+			if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect))
+				return false;
+
+			*original = *slot;
+			*slot = replacement;
+
+			DWORD ignored = 0;
+			VirtualProtect(slot, sizeof(void*), old_protect, &ignored);
+			return true;
+		}
+
+		void patch_interface(void* iface)
+		{
+			if (!iface)
+				return;
+
+			auto* vtbl = *reinterpret_cast<void***>(iface);
+
+			{
+				std::lock_guard<std::mutex> lock(g_hook_mtx);
+				if (g_present_orig.count(vtbl))
+					return;
+			}
+
+			void* present_original = nullptr;
+			void* resize_original = nullptr;
+			if (!patch_slot(vtbl, k_present_index,
+				reinterpret_cast<void*>(&present_hook), &present_original))
+				return;
+			patch_slot(vtbl, k_resize_index,
+				reinterpret_cast<void*>(&resize_hook), &resize_original);
+
+			std::lock_guard<std::mutex> lock(g_hook_mtx);
+			g_present_orig[vtbl] = reinterpret_cast<present_fn>(present_original);
+			if (resize_original)
+				g_resize_orig[vtbl] = reinterpret_cast<resize_fn>(resize_original);
+		}
+	}
+
+	bool game_present_recent()
+	{
+		const long long last = g_last_present_ms.load();
+		return last != 0 && (now_ms() - last) < 2000;
+	}
+
+	bool install_d3d11_hook()
+	{
+		std::lock_guard<std::mutex> lock(g_hook_mtx);
+		if (g_installed)
+			return true;
+
+		WNDCLASSEXA wc{};
+		wc.cbSize = sizeof(wc);
+		wc.style = CS_CLASSDC;
+		wc.lpfnWndProc = DefWindowProcA;
+		wc.hInstance = GetModuleHandleA(nullptr);
+		wc.lpszClassName = "T4Probe";
+		RegisterClassExA(&wc);
+
+		HWND probe = CreateWindowExA(0, "T4Probe", "", WS_POPUP, 0, 0, 4, 4,
+			nullptr, nullptr, wc.hInstance, nullptr);
+		if (!probe)
+			return false;
+
+		DXGI_SWAP_CHAIN_DESC sd{};
+		sd.BufferCount = 1;
+		sd.BufferDesc.Width = 4;
+		sd.BufferDesc.Height = 4;
+		sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		sd.OutputWindow = probe;
+		sd.SampleDesc.Count = 1;
+		sd.Windowed = TRUE;
+		sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+		ID3D11Device* device = nullptr;
+		ID3D11DeviceContext* context = nullptr;
+		IDXGISwapChain* swap = nullptr;
+		D3D_FEATURE_LEVEL level{};
+
+		HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
+			nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &swap, &device, &level,
+			&context);
+		if (FAILED(hr))
+		{
+			hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP,
+				nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &swap, &device, &level,
+				&context);
+		}
+
+		if (FAILED(hr) || !swap)
+		{
+			DestroyWindow(probe);
+			UnregisterClassA("T4Probe", wc.hInstance);
+			return false;
+		}
+
+		patch_interface(swap);
+
+		const IID* iids[] = {
+			&__uuidof(IDXGISwapChain1),
+			&__uuidof(IDXGISwapChain2),
+			&__uuidof(IDXGISwapChain3),
+			&__uuidof(IDXGISwapChain4),
+		};
+		for (const IID* iid : iids)
+		{
+			void* queried = nullptr;
+			if (SUCCEEDED(swap->QueryInterface(*iid, &queried)) && queried)
+			{
+				patch_interface(queried);
+				reinterpret_cast<IUnknown*>(queried)->Release();
+			}
+		}
+
+		g_installed = true;
+
+		swap->Release();
+		if (context) context->Release();
+		if (device) device->Release();
+
+		DestroyWindow(probe);
+		// class stays registered; unregistering while other threads may still
+		// reference the vtable is not worth the race.
+		return true;
+	}
+}

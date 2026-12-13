@@ -62,9 +62,7 @@ struct VSOut
 
 VSOut vs_main(VSIn i)
 {
-    // rX = rotation row X * part size; inv_size undoes the scale for normals
-    float3 lp = i.pos;
-    float3 wp = float3(dot(r0.xyz, lp), dot(r1.xyz, lp), dot(r2.xyz, lp)) + wpos.xyz;
+    float3 wp = float3(dot(r0.xyz, i.pos), dot(r1.xyz, i.pos), dot(r2.xyz, i.pos)) + wpos.xyz;
 
     float3 nl = i.nrm * inv_size.xyz;
     float3 wn = float3(
@@ -147,24 +145,24 @@ Out ps_main(VSOut i)
 
     switch (mode)
     {
-    case 0: // flat - solid fill, faint face shading, opaque
+    case 0:
         c = fill * (0.84 + ndl * 0.16);
         gmask = 0.0;
         break;
-    case 1: // lit
+    case 1:
         c = fill * (0.30 + ndl * 0.78);
         gmask = rim * 0.20;
         break;
-    case 2: // clay
+    case 2:
         c = fill * (0.34 + saturate(N.y * 0.5 + 0.5) * 0.60);
         gmask = 0.0;
         break;
-    case 3: // glass
+    case 3:
         c = fill * (0.22 + rim * 0.55);
         a *= saturate(0.16 + rim * 0.90);
         gmask = rim * 0.35;
         break;
-    case 4: // crystal
+    case 4:
     {
         float3 L = normalize(float3(0.42, -0.66, 0.62));
         float3 H = normalize(L + float3(0.0, 0.0, 1.0));
@@ -173,7 +171,7 @@ Out ps_main(VSOut i)
         gmask = rim * 0.45;
     }
         break;
-    case 5: // ice
+    case 5:
     {
         float n = fbm2(uv * 0.045 + time * 0.05);
         c = lerp(fill, float3(0.86, 0.94, 1.0), n * 0.35) * (0.30 + ndl * 0.70);
@@ -181,12 +179,12 @@ Out ps_main(VSOut i)
         gmask = rim * 0.30 + n * 0.20;
     }
         break;
-    case 6: // prism
+    case 6:
         c = hue_rot(fill, rim * 3.4 + ndl * 1.2);
         a *= saturate(0.55 + rim * 0.45);
         gmask = rim * 0.30;
         break;
-    case 7: // heat
+    case 7:
     {
         float n = fbm2(uv * 0.030 + float2(0.0, -time * 0.35));
         n = fbm2(uv * 0.055 + n * 1.3 + time * 0.10);
@@ -195,7 +193,7 @@ Out ps_main(VSOut i)
         gmask = flame * 0.55;
     }
         break;
-    default: // core
+    default:
         c = fill * (0.22 + rim * 0.35);
         gmask = rim * 0.85;
         break;
@@ -248,7 +246,9 @@ Out ps_main(VSOut i)
 			UINT index_count = 0;
 		};
 
-		struct state_t
+		// Every GPU resource is owned per device: the overlay device and the
+		// game's device are different objects and cannot share buffers.
+		struct device_ctx
 		{
 			ID3D11Device* device = nullptr;
 			ID3D11DeviceContext* context = nullptr;
@@ -267,12 +267,13 @@ Out ps_main(VSOut i)
 			UINT depth_w = 0;
 			UINT depth_h = 0;
 			bool ready = false;
+
+			std::unordered_map<std::uint64_t, gpu_mesh> meshes;
 		};
 
-		state_t g{};
-		std::unordered_map<std::uint64_t, gpu_mesh> g_meshes;
-		std::mutex g_mesh_mtx;
-		frame_cb g_frame_view{};
+		std::unordered_map<ID3D11Device*, device_ctx> g_devices;
+		std::mutex g_devices_mtx;
+		std::mutex g_render_mtx;
 
 		void release_mesh(gpu_mesh& m)
 		{
@@ -281,27 +282,27 @@ Out ps_main(VSOut i)
 			m = {};
 		}
 
-		void release_device_state()
+		void release_device_ctx(device_ctx& d)
 		{
-			{
-				std::lock_guard<std::mutex> lock(g_mesh_mtx);
-				for (auto& kv : g_meshes)
-					release_mesh(kv.second);
-				g_meshes.clear();
-			}
+			for (auto& kv : d.meshes)
+				release_mesh(kv.second);
+			d.meshes.clear();
 
-			if (g.vs) g.vs->Release();
-			if (g.ps) g.ps->Release();
-			if (g.layout) g.layout->Release();
-			if (g.frame_cb) g.frame_cb->Release();
-			if (g.style_cb) g.style_cb->Release();
-			if (g.blend) g.blend->Release();
-			if (g.raster) g.raster->Release();
-			if (g.depth_on) g.depth_on->Release();
-			if (g.depth_off) g.depth_off->Release();
-			if (g.depth_view) g.depth_view->Release();
-			if (g.depth_tex) g.depth_tex->Release();
-			g = {};
+			if (d.vs) d.vs->Release();
+			if (d.ps) d.ps->Release();
+			if (d.layout) d.layout->Release();
+			if (d.frame_cb) d.frame_cb->Release();
+			if (d.style_cb) d.style_cb->Release();
+			if (d.blend) d.blend->Release();
+			if (d.raster) d.raster->Release();
+			if (d.depth_on) d.depth_on->Release();
+			if (d.depth_off) d.depth_off->Release();
+			if (d.depth_view) d.depth_view->Release();
+			if (d.depth_tex) d.depth_tex->Release();
+
+			ID3D11Device* device = d.device;
+			d = {};
+			d.device = device;
 		}
 
 		bool compile_stage(const char* entry, const char* target, ID3DBlob** out)
@@ -315,16 +316,16 @@ Out ps_main(VSOut i)
 			return SUCCEEDED(hr) && *out != nullptr;
 		}
 
-		bool ensure_device(ID3D11Device* device, ID3D11DeviceContext* context)
+		bool ensure_device(device_ctx& d, ID3D11Device* device, ID3D11DeviceContext* context)
 		{
-			if (g.device == device && g.ready)
+			if (d.ready && d.device == device)
 				return true;
 
-			if (g.device)
-				release_device_state();
+			if (d.ready)
+				release_device_ctx(d);
 
-			g.device = device;
-			g.context = context;
+			d.device = device;
+			d.context = context;
 
 			ID3DBlob* vs_blob = nullptr;
 			ID3DBlob* ps_blob = nullptr;
@@ -337,9 +338,9 @@ Out ps_main(VSOut i)
 			}
 
 			bool ok = SUCCEEDED(device->CreateVertexShader(
-				vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &g.vs))
+				vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &d.vs))
 				&& SUCCEEDED(device->CreatePixelShader(
-					ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &g.ps));
+					ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &d.ps));
 
 			if (ok)
 			{
@@ -351,7 +352,7 @@ Out ps_main(VSOut i)
 				};
 				ok = SUCCEEDED(device->CreateInputLayout(
 					desc, 2, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
-					&g.layout));
+					&d.layout));
 			}
 
 			vs_blob->Release();
@@ -365,9 +366,9 @@ Out ps_main(VSOut i)
 			cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 			cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 			cb.ByteWidth = sizeof(frame_cb);
-			ok = SUCCEEDED(device->CreateBuffer(&cb, nullptr, &g.frame_cb));
+			ok = SUCCEEDED(device->CreateBuffer(&cb, nullptr, &d.frame_cb));
 			cb.ByteWidth = sizeof(style_cb);
-			ok = ok && SUCCEEDED(device->CreateBuffer(&cb, nullptr, &g.style_cb));
+			ok = ok && SUCCEEDED(device->CreateBuffer(&cb, nullptr, &d.style_cb));
 
 			if (ok)
 			{
@@ -381,7 +382,7 @@ Out ps_main(VSOut i)
 				rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
 				rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
 				rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-				ok = SUCCEEDED(device->CreateBlendState(&bd, &g.blend));
+				ok = SUCCEEDED(device->CreateBlendState(&bd, &d.blend));
 			}
 
 			if (ok)
@@ -390,7 +391,7 @@ Out ps_main(VSOut i)
 				rd.FillMode = D3D11_FILL_SOLID;
 				rd.CullMode = D3D11_CULL_NONE;
 				rd.DepthClipEnable = TRUE;
-				ok = SUCCEEDED(device->CreateRasterizerState(&rd, &g.raster));
+				ok = SUCCEEDED(device->CreateRasterizerState(&rd, &d.raster));
 			}
 
 			if (ok)
@@ -399,28 +400,28 @@ Out ps_main(VSOut i)
 				dd.DepthEnable = TRUE;
 				dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
 				dd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
-				ok = SUCCEEDED(device->CreateDepthStencilState(&dd, &g.depth_on));
+				ok = SUCCEEDED(device->CreateDepthStencilState(&dd, &d.depth_on));
 
 				dd.DepthEnable = FALSE;
 				dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-				ok = ok && SUCCEEDED(device->CreateDepthStencilState(&dd, &g.depth_off));
+				ok = ok && SUCCEEDED(device->CreateDepthStencilState(&dd, &d.depth_off));
 			}
 
-			g.ready = ok;
+			d.ready = ok;
 			return ok;
 		}
 
-		bool ensure_depth(std::uint32_t width, std::uint32_t height)
+		bool ensure_depth(device_ctx& d, std::uint32_t width, std::uint32_t height)
 		{
 			if (!width || !height)
 				return false;
-			if (g.depth_view && g.depth_w == width && g.depth_h == height)
+			if (d.depth_view && d.depth_w == width && d.depth_h == height)
 				return true;
 
-			if (g.depth_view) g.depth_view->Release();
-			if (g.depth_tex) g.depth_tex->Release();
-			g.depth_view = nullptr;
-			g.depth_tex = nullptr;
+			if (d.depth_view) d.depth_view->Release();
+			if (d.depth_tex) d.depth_tex->Release();
+			d.depth_view = nullptr;
+			d.depth_tex = nullptr;
 
 			D3D11_TEXTURE2D_DESC td{};
 			td.Width = width;
@@ -432,19 +433,18 @@ Out ps_main(VSOut i)
 			td.Usage = D3D11_USAGE_DEFAULT;
 			td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
 
-			if (FAILED(g.device->CreateTexture2D(&td, nullptr, &g.depth_tex)))
+			if (FAILED(d.device->CreateTexture2D(&td, nullptr, &d.depth_tex)))
 				return false;
-			if (FAILED(g.device->CreateDepthStencilView(g.depth_tex, nullptr, &g.depth_view)))
+			if (FAILED(d.device->CreateDepthStencilView(d.depth_tex, nullptr, &d.depth_view)))
 				return false;
 
-			g.depth_w = width;
-			g.depth_h = height;
+			d.depth_w = width;
+			d.depth_h = height;
 			return true;
 		}
 
-		void build_box(gpu_mesh& m)
+		void build_box(device_ctx& d, gpu_mesh& m)
 		{
-			// 24 verts, 6 flat per-face normals so every cube side shades as one block
 			const vertex verts[24] = {
 				{ -0.5f, -0.5f, -0.5f, -1, 0, 0 }, { -0.5f, -0.5f,  0.5f, -1, 0, 0 },
 				{ -0.5f,  0.5f,  0.5f, -1, 0, 0 }, { -0.5f,  0.5f, -0.5f, -1, 0, 0 },
@@ -474,13 +474,13 @@ Out ps_main(VSOut i)
 			bd.ByteWidth = sizeof(verts);
 			D3D11_SUBRESOURCE_DATA sd{};
 			sd.pSysMem = verts;
-			if (FAILED(g.device->CreateBuffer(&bd, &sd, &m.vb)))
+			if (FAILED(d.device->CreateBuffer(&bd, &sd, &m.vb)))
 				return;
 
 			bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
 			bd.ByteWidth = sizeof(idx);
 			sd.pSysMem = idx;
-			if (FAILED(g.device->CreateBuffer(&bd, &sd, &m.ib)))
+			if (FAILED(d.device->CreateBuffer(&bd, &sd, &m.ib)))
 			{
 				m.vb->Release();
 				m.vb = nullptr;
@@ -489,7 +489,7 @@ Out ps_main(VSOut i)
 			m.index_count = 36;
 		}
 
-		bool build_from_mesh(const meshparser::parsed_mesh& mesh, gpu_mesh& m)
+		bool build_from_mesh(device_ctx& d, const meshparser::parsed_mesh& mesh, gpu_mesh& m)
 		{
 			constexpr std::size_t k_max_faces = 20000;
 			if (mesh.vertices.empty() || mesh.faces.empty())
@@ -547,13 +547,13 @@ Out ps_main(VSOut i)
 			bd.ByteWidth = static_cast<UINT>(verts.size() * sizeof(vertex));
 			D3D11_SUBRESOURCE_DATA sd{};
 			sd.pSysMem = verts.data();
-			if (FAILED(g.device->CreateBuffer(&bd, &sd, &m.vb)))
+			if (FAILED(d.device->CreateBuffer(&bd, &sd, &m.vb)))
 				return false;
 
 			bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
 			bd.ByteWidth = static_cast<UINT>(idx.size() * sizeof(std::uint32_t));
 			sd.pSysMem = idx.data();
-			if (FAILED(g.device->CreateBuffer(&bd, &sd, &m.ib)))
+			if (FAILED(d.device->CreateBuffer(&bd, &sd, &m.ib)))
 			{
 				m.vb->Release();
 				m.vb = nullptr;
@@ -564,20 +564,21 @@ Out ps_main(VSOut i)
 			return true;
 		}
 
-		gpu_mesh* get_mesh(std::uint64_t asset_id,
+		gpu_mesh* get_mesh(device_ctx& d, std::uint64_t asset_id,
 			const meshparser::parsed_mesh* mesh)
 		{
-			std::lock_guard<std::mutex> lock(g_mesh_mtx);
-			auto it = g_meshes.find(asset_id);
-			if (it != g_meshes.end())
+			auto it = d.meshes.find(asset_id);
+			if (it != d.meshes.end())
 				return it->second.index_count ? &it->second : nullptr;
 
 			gpu_mesh built{};
-			const bool ok = mesh ? build_from_mesh(*mesh, built) : (build_box(built), built.ib != nullptr);
+			const bool ok = mesh
+				? build_from_mesh(d, *mesh, built)
+				: (build_box(d, built), built.ib != nullptr);
 			if (!ok)
 				return nullptr;
 
-			auto& slot = g_meshes[asset_id];
+			auto& slot = d.meshes[asset_id];
 			slot = built;
 			return &slot;
 		}
@@ -645,7 +646,9 @@ Out ps_main(VSOut i)
 			}
 		};
 
-		void draw_part(gpu_mesh* mesh, rbx::primitive_t& prim)
+		frame_cb g_frame_view{};
+
+		void draw_part(device_ctx& d, gpu_mesh* mesh, rbx::primitive_t& prim)
 		{
 			if (!mesh || !mesh->index_count)
 				return;
@@ -680,17 +683,17 @@ Out ps_main(VSOut i)
 			fc.inv_size[3] = 1.f;
 
 			D3D11_MAPPED_SUBRESOURCE mapped{};
-			if (SUCCEEDED(g.context->Map(g.frame_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+			if (SUCCEEDED(d.context->Map(d.frame_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
 			{
 				std::memcpy(mapped.pData, &fc, sizeof(fc));
-				g.context->Unmap(g.frame_cb, 0);
+				d.context->Unmap(d.frame_cb, 0);
 			}
 
 			const UINT stride = sizeof(vertex);
 			const UINT offset = 0;
-			g.context->IASetVertexBuffers(0, 1, &mesh->vb, &stride, &offset);
-			g.context->IASetIndexBuffer(mesh->ib, DXGI_FORMAT_R32_UINT, 0);
-			g.context->DrawIndexed(mesh->index_count, 0, 0);
+			d.context->IASetVertexBuffers(0, 1, &mesh->vb, &stride, &offset);
+			d.context->IASetIndexBuffer(mesh->ib, DXGI_FORMAT_R32_UINT, 0);
+			d.context->DrawIndexed(mesh->index_count, 0, 0);
 		}
 
 		bool is_visible_part(const std::string& name)
@@ -701,10 +704,13 @@ Out ps_main(VSOut i)
 
 	void reset()
 	{
-		release_device_state();
+		std::lock_guard<std::mutex> lock(g_devices_mtx);
+		for (auto& kv : g_devices)
+			release_device_ctx(kv.second);
+		g_devices.clear();
 	}
 
-	void render(ID3D11Device* device, ID3D11DeviceContext* context,
+	void render_device(ID3D11Device* device, ID3D11DeviceContext* context,
 		ID3D11RenderTargetView* rtv, std::uint32_t width, std::uint32_t height)
 	{
 		if (!device || !context || !rtv)
@@ -712,9 +718,17 @@ Out ps_main(VSOut i)
 		if (!settings::visuals::chams || settings::visuals::chams_type != 3)
 			return;
 
-		if (!ensure_device(device, context))
+		std::lock_guard<std::mutex> render_lock(g_render_mtx);
+
+		device_ctx* d = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(g_devices_mtx);
+			d = &g_devices[device];
+		}
+
+		if (!ensure_device(*d, device, context))
 			return;
-		if (!ensure_depth(width, height))
+		if (!ensure_depth(*d, width, height))
 			return;
 
 		const math::matrix4 view = game::visengine.get_viewmatrix();
@@ -745,13 +759,12 @@ Out ps_main(VSOut i)
 		if (style.opacity > 1.f) style.opacity = 1.f;
 
 		D3D11_MAPPED_SUBRESOURCE mapped{};
-		if (SUCCEEDED(context->Map(g.style_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+		if (SUCCEEDED(context->Map(d->style_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
 		{
 			std::memcpy(mapped.pData, &style, sizeof(style));
-			context->Unmap(g.style_cb, 0);
+			context->Unmap(d->style_cb, 0);
 		}
 
-		// view rows into frame constants (row-vector convention, clip = view * world)
 		for (int i = 0; i < 4; ++i)
 		{
 			g_frame_view.v0[i] = view.m[0][i];
@@ -760,7 +773,6 @@ Out ps_main(VSOut i)
 			g_frame_view.v3[i] = view.m[3][i];
 		}
 
-		// clip-space -> overlay backbuffer (game viewport may differ in size)
 		const math::vector2 game_dims = game::visengine.get_dimensions();
 		g_frame_view.viewport[0] = game_dims.x > 1.f ? width / game_dims.x : 1.f;
 		g_frame_view.viewport[1] = game_dims.y > 1.f ? height / game_dims.y : 1.f;
@@ -775,21 +787,21 @@ Out ps_main(VSOut i)
 		vp.Height = static_cast<float>(height);
 		vp.MaxDepth = 1.f;
 
-		context->OMSetRenderTargets(1, &rtv, g.depth_view);
-		context->ClearDepthStencilView(g.depth_view, D3D11_CLEAR_DEPTH, 1.f, 0);
+		context->OMSetRenderTargets(1, &rtv, d->depth_view);
+		context->ClearDepthStencilView(d->depth_view, D3D11_CLEAR_DEPTH, 1.f, 0);
 		context->RSSetViewports(1, &vp);
-		context->IASetInputLayout(g.layout);
+		context->IASetInputLayout(d->layout);
 		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		context->VSSetShader(g.vs, nullptr, 0);
-		context->PSSetShader(g.ps, nullptr, 0);
-		context->VSSetConstantBuffers(0, 1, &g.frame_cb);
-		context->PSSetConstantBuffers(13, 1, &g.style_cb);
-		context->RSSetState(g.raster);
+		context->VSSetShader(d->vs, nullptr, 0);
+		context->PSSetShader(d->ps, nullptr, 0);
+		context->VSSetConstantBuffers(0, 1, &d->frame_cb);
+		context->PSSetConstantBuffers(13, 1, &d->style_cb);
+		context->RSSetState(d->raster);
 
 		const float blend_factor[4]{ 0.f, 0.f, 0.f, 0.f };
-		context->OMSetBlendState(g.blend, blend_factor, 0xffffffff);
+		context->OMSetBlendState(d->blend, blend_factor, 0xffffffff);
 		context->OMSetDepthStencilState(
-			settings::visuals::native_xray ? g.depth_off : g.depth_on, 0);
+			settings::visuals::native_xray ? d->depth_off : d->depth_on, 0);
 
 		auto draw_entity = [&](const cache::entity_t& entity)
 		{
@@ -841,11 +853,11 @@ Out ps_main(VSOut i)
 						asset_key = reinterpret_cast<std::uint64_t>(mesh.get());
 				}
 
-				gpu_mesh* gpu = get_mesh(asset_key, mesh.get());
+				gpu_mesh* gpu = get_mesh(*d, asset_key, mesh.get());
 				if (!gpu)
 					continue;
 
-				draw_part(gpu, prim);
+				draw_part(*d, gpu, prim);
 			}
 		};
 
